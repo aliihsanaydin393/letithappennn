@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <title>Neon Player 🎵</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #fff;
+      font-family: Arial, sans-serif;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <!-- Ses dosyası: ismini ve konumunu kendine göre değiştir -->
+  <audio id="track" src="Tame Impala - Let It Happen.wav"></audio>
+
+  <canvas id="canvas"></canvas>
+
+  <script>
+    // ==== Konfigürasyon ====
+    const START_TIME = 320.0;
+    const END_TIME   = 467.0;
+    const SEGMENT_DURATION = END_TIME - START_TIME;
+    const TRACK_BPM = 125.0;
+    const HEARTS_PER_SECOND = 60.0;
+    const FIREWORK_INTERVAL = 0.6;
+
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const audio = document.getElementById("track");
+
+    let WIDTH = window.innerWidth;
+    let HEIGHT = window.innerHeight;
+    canvas.width = WIDTH;
+    canvas.height = HEIGHT;
+
+    function resize() {
+      WIDTH = window.innerWidth;
+      HEIGHT = window.innerHeight;
+      canvas.width = WIDTH;
+      canvas.height = HEIGHT;
+      buttonRect.w = 260;
+      buttonRect.h = 100;
+      buttonRect.x = (WIDTH - buttonRect.w) / 2;
+      buttonRect.y = (HEIGHT - buttonRect.h) / 2;
+    }
+    window.addEventListener("resize", resize);
+
+    // ==== Durum değişkenleri ====
+    let isPlaying = false;
+    let animationTime = 0.0; // çizim zamanı
+    let playStartTime = null; // şarkı segmenti başlangıcı
+    let lastFireworkTime = 0.0;
+    let heartSpawnAccumulator = 0.0;
+
+    let lastFrameTime = performance.now() / 1000;
+
+    // ==== Mouse ====
+    let mouseX = 0;
+    let mouseY = 0;
+    let mouseDown = false;
+
+    canvas.addEventListener("mousemove", (e) => {
+      mouseX = e.clientX;
+      mouseY = e.clientY;
+    });
+
+    canvas.addEventListener("mousedown", (e) => {
+      if (e.button === 0) {
+        mouseDown = true;
+        if (pointInRect(mouseX, mouseY, buttonRect)) {
+          playSegment();
+        }
+      }
+    });
+
+    canvas.addEventListener("mouseup", (e) => {
+      if (e.button === 0) mouseDown = false;
+    });
+
+    // ==== Yardımcılar ====
+    function clamp(v, min, max) {
+      return v < min ? min : v > max ? max : v;
+    }
+
+    function pointInRect(x, y, rect) {
+      return x >= rect.x && x <= rect.x + rect.w &&
+             y >= rect.y && y <= rect.y + rect.h;
+    }
+
+    function drawLine(x1, y1, x2, y2, width = 1, color = "#fff") {
+      ctx.lineWidth = width;
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+
+    function drawCircle(x, y, r, lineWidth, color) {
+      ctx.lineWidth = lineWidth;
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // ==== Parçacıklar / Fireworks ====
+    class Particle {
+      constructor(x, y, color) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 150 + Math.random() * 250;
+        this.vx = Math.cos(angle) * speed;
+        this.vy = Math.sin(angle) * speed;
+        this.x = x;
+        this.y = y;
+        this.life = 0.8 + Math.random() * 0.8;
+        this.age = 0;
+        this.color = color; // {r,g,b}
+        this.size = 2 + Math.random() * 2;
+        this.alpha = 1;
+      }
+
+      update(dt) {
+        this.age += dt;
+        this.x += this.vx * dt;
+        this.y += this.vy * dt + 60 * dt; // hafif yerçekimi
+        const t = Math.max(0, 1 - this.age / this.life);
+        this.alpha = clamp(t, 0, 1);
+      }
+
+      isDead() {
+        return this.age >= this.life;
+      }
+
+      draw() {
+        if (this.alpha <= 0) return;
+        ctx.save();
+        ctx.globalAlpha = this.alpha;
+        ctx.fillStyle = `rgb(${this.color.r},${this.color.g},${this.color.b})`;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    class Firework {
+      constructor(x, y) {
+        this.particles = [];
+        const baseColor = Firework.randomNeonColor();
+        for (let i = 0; i < 80; i++) {
+          this.particles.push(new Particle(x, y, baseColor));
+        }
+      }
+
+      static randomNeonColor() {
+        const hue = Math.random() * Math.PI * 2;
+        const r = clamp((Math.sin(hue) + 1) * 127, 0, 255);
+        const g = clamp((Math.sin(hue + 2) + 1) * 127, 0, 255);
+        const b = clamp((Math.sin(hue + 4) + 1) * 127, 0, 255);
+        return { r: r | 0, g: g | 0, b: b | 0 };
+      }
+
+      update(dt) {
+        for (const p of this.particles) p.update(dt);
+        this.particles = this.particles.filter(p => !p.isDead());
+      }
+
+      isDead() {
+        return this.particles.length === 0;
+      }
+
+      draw() {
+        for (const p of this.particles) p.draw();
+      }
+    }
+
+    const fireworks = [];
+
+    // ==== Kalpler ====
+    class Heart {
+      constructor(x, y, scale = 1) {
+        this.x = x;
+        this.y = y;
+        this.scale = scale;
+        this.vx = -40 + Math.random() * 80;
+        this.vy = -140 - Math.random() * 60;
+        this.life = 1.5 + Math.random() * 1.5;
+        this.age = 0;
+
+        const hue = Math.random() * Math.PI * 2;
+        const r = clamp((Math.sin(hue) + 1) * 120 + 80, 150, 255);
+        const g = clamp((Math.sin(hue + 2) + 1) * 80, 0, 255);
+        const b = clamp((Math.sin(hue + 4) + 1) * 120 + 80, 120, 255);
+        this.color = { r: r | 0, g: g | 0, b: b | 0 };
+        this.alpha = 1;
+      }
+
+      update(dt) {
+        this.age += dt;
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+        this.vy -= 10 * dt; // hafif hızlanma yukarı
+        const t = Math.max(0, 1 - this.age / this.life);
+        this.alpha = clamp(t, 0, 1);
+      }
+
+      isDead() {
+        return this.age >= this.life || this.y < -100;
+      }
+
+      draw() {
+        if (this.alpha <= 0) return;
+        const size = 18 * this.scale;
+        const r = this.color.r, g = this.color.g, b = this.color.b;
+
+        ctx.save();
+        ctx.globalAlpha = this.alpha;
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+
+        const x = this.x;
+        const y = this.y;
+
+        ctx.beginPath();
+        // sol daire
+        ctx.arc(x - size * 0.3, y - size * 0.2, size * 0.6, 0, Math.PI * 2);
+        // sağ daire
+        ctx.arc(x + size * 0.3, y - size * 0.2, size * 0.6, 0, Math.PI * 2);
+        // üçgen alt
+        ctx.moveTo(x - size * 1.0, y - size * 0.1);
+        ctx.lineTo(x + size * 1.0, y - size * 0.1);
+        ctx.lineTo(x, y + size * 1.1);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.restore();
+      }
+    }
+
+    const hearts = [];
+
+    // ==== Neon arka plan vs ====
+    function drawNeonBackground(timeValue) {
+      const r = ((Math.sin(timeValue * 0.5) + 1) * 127) | 0;
+      const g = ((Math.sin(timeValue * 0.7 + 2) + 1) * 127) | 0;
+      const b = ((Math.sin(timeValue * 0.9 + 4) + 1) * 127) | 0;
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+      for (let i = 0; i < 10; i++) {
+        const offset = ((Math.sin(timeValue * 0.8 + i) * 0.5 + 0.5) * HEIGHT) | 0;
+        const stripeHeight = 20;
+        const brightness = ((Math.sin(timeValue * 1.5 + i * 0.7) + 1) * 100 + 55) | 0;
+        const rr = clamp(brightness, 0, 255);
+        const gg = clamp(255 - brightness / 2, 0, 255);
+        const bb = clamp(200, 0, 255);
+        ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
+        ctx.fillRect(0, offset, WIDTH, stripeHeight);
+      }
+    }
+
+    function drawNeonRings(timeValue) {
+      for (let i = 0; i < 6; i++) {
+        const phase = timeValue * (0.4 + i * 0.15);
+        const x = WIDTH / 2 + Math.sin(phase) * (250 + i * 25);
+        const y = HEIGHT / 2 + Math.cos(phase * 1.4) * (140 + i * 20);
+        const radius = 140 + i * 30;
+        ctx.save();
+        ctx.globalAlpha = 0.24;
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "white";
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    function drawOrbitingOrbs(timeValue) {
+      const cx = WIDTH / 2;
+      const cy = HEIGHT / 2;
+      for (let i = 0; i < 10; i++) {
+        const radius = 80 + i * 25;
+        const speed = 0.6 + i * 0.1;
+        const angle = timeValue * speed + i * 0.6;
+        const x = cx + Math.cos(angle) * radius;
+        const y = cy + Math.sin(angle) * radius * 0.7;
+
+        const rr = clamp((Math.sin(angle * 2) + 1) * 120, 0, 255) | 0;
+        const gg = clamp((Math.sin(angle * 2 + 2) + 1) * 120, 0, 255) | 0;
+        const bb = clamp((Math.sin(angle * 2 + 4) + 1) * 120, 0, 255) | 0;
+
+        ctx.save();
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
+        ctx.beginPath();
+        ctx.arc(x, y, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    function drawSpiralDots(timeValue) {
+      const cx = WIDTH / 2;
+      const cy = HEIGHT / 2;
+      const maxRadius = Math.min(WIDTH, HEIGHT) / 2;
+      const steps = 120;
+      for (let i = 0; i < steps; i++) {
+        const t = (i / steps) * 6 * Math.PI;
+        const r = (i / steps) * maxRadius * 0.7;
+        const angle = t + timeValue * 0.8;
+        const x = cx + Math.cos(angle) * r;
+        const y = cy + Math.sin(angle) * r;
+
+        const rr = clamp((Math.sin(t + timeValue) + 1) * 120, 0, 255) | 0;
+        const gg = clamp((Math.sin(t + 2 + timeValue) + 1) * 120, 0, 255) | 0;
+        const bb = clamp((Math.sin(t + 4 + timeValue) + 1) * 120, 0, 255) | 0;
+
+        ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
+        ctx.beginPath();
+        ctx.arc(x, y, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawStarRays(timeValue) {
+      const cx = WIDTH / 2;
+      const cy = HEIGHT / 2;
+      const num_rays = 24;
+      const length = Math.min(WIDTH, HEIGHT) * 0.6;
+
+      for (let i = 0; i < num_rays; i++) {
+        const angle = timeValue * 0.8 + i * (Math.PI * 2 / num_rays);
+        const x = cx + Math.cos(angle) * length;
+        const y = cy + Math.sin(angle) * length;
+
+        const base = Math.sin(angle * 2);
+        const rr = clamp((base + 1) * 120 + 60, 0, 255) | 0;
+        const gg = clamp((Math.sin(angle * 2 + 2) + 1) * 120 + 30, 0, 255) | 0;
+        const bb = clamp((Math.sin(angle * 2 + 4) + 1) * 120 + 30, 0, 255) | 0;
+        const color = `rgb(${rr},${gg},${bb})`;
+
+        drawLine(cx, cy, x, y, 2, color);
+      }
+    }
+
+    // ==== Dansçı ====
+    class Dancer {
+      constructor(baseFracX, baseGroundY, scale = 1.0, phase = 0.0) {
+        this.baseFracX = baseFracX;
+        this.baseGroundY = baseGroundY;
+        this.scale = scale;
+        this.phase = phase;
+
+        this.moveSpeed = 0.15 + Math.random() * 0.20;
+        this.moveAmp = (0.18 + Math.random() * 0.17) * WIDTH;
+        this.vertSpeed = 0.12 + Math.random() * 0.13;
+        this.vertAmp = 15 + Math.random() * 30;
+      }
+
+      draw(animT, songTime, songProgress, playing) {
+        const s = this.scale;
+        let base_t, beat_phase;
+
+        if (!playing) {
+          base_t = 0;
+          beat_phase = this.phase;
+          songProgress = 0.0;
+        } else {
+          base_t = songTime;
+          const beat_freq = TRACK_BPM / 60.0;
+          beat_phase = 2 * Math.PI * beat_freq * base_t + this.phase;
+        }
+
+        const center_x = this.baseFracX * WIDTH;
+        const wander_x = Math.sin(animT * this.moveSpeed + this.phase * 0.7) * this.moveAmp;
+        let hip_center_x = center_x + wander_x;
+
+        const base_ground = this.baseGroundY;
+        const wander_y = Math.sin(animT * this.vertSpeed + this.phase * 1.1) * this.vertAmp;
+        let ground_y = base_ground + wander_y;
+
+        const sway = playing ? Math.sin(beat_phase / 2) : 0;
+        const step = playing ? Math.sin(beat_phase) : 0;
+        const cross_step = playing ? Math.sin(beat_phase * 0.5 + 1.2) : 0;
+        const bounce = playing ? Math.sin(beat_phase * 2) * 10 * s : 0;
+        const hip_twist = playing ? Math.sin(beat_phase * 0.7) : 0;
+
+        const arm_wave = playing ? Math.sin(beat_phase * 1.5) : 0;
+        const shoulder_wave = playing ? Math.sin(base_t * 0.9 + this.phase) * 8 * s : 0;
+        const torso_bend = playing ? Math.sin(base_t * 0.4 + this.phase) * 10 * s : 0;
+
+        let intensity = playing ? 0.6 + songProgress * 0.7 : 0.6;
+
+        let hip_x = hip_center_x + (sway + 0.4 * cross_step) * 25 * s * intensity;
+        let hip_y = ground_y - 45 * s + bounce * intensity;
+
+        let chest_y = hip_y - 40 * s + torso_bend * 0.2;
+        let head_y = chest_y - 35 * s - torso_bend * 0.1;
+        const head_r = 14 * s;
+
+        let shoulder_y = chest_y - 8 * s + shoulder_wave * 0.4 * intensity;
+        const shoulder_left = { x: hip_x - 10 * s - hip_twist * 5 * s, y: shoulder_y };
+        const shoulder_right = { x: hip_x + 10 * s + hip_twist * 5 * s, y: shoulder_y };
+
+        const arm_len = 40 * s;
+        const forearm_len = 30 * s;
+
+        let chorus_boost = 0.0;
+        if (playing && songProgress > 0.5) {
+          chorus_boost = (songProgress - 0.5) * 1.5;
+        }
+
+        let left_arm_angle = -0.3 - chorus_boost + arm_wave * 0.5;
+        let right_arm_angle = 0.3 + chorus_boost - arm_wave * 0.5;
+
+        const lx1 = shoulder_left.x;
+        const ly1 = shoulder_left.y;
+        const lx2 = lx1 + Math.cos(left_arm_angle) * arm_len;
+        const ly2 = ly1 + Math.sin(left_arm_angle) * arm_len;
+        const lx3 = lx2 + Math.cos(left_arm_angle + 0.8 * Math.sin(base_t * 3 + this.phase)) * forearm_len;
+        const ly3 = ly2 + Math.sin(left_arm_angle + 0.8 * Math.sin(base_t * 3 + this.phase)) * forearm_len;
+
+        const rx1 = shoulder_right.x;
+        const ry1 = shoulder_right.y;
+        const rx2 = rx1 + Math.cos(right_arm_angle) * arm_len;
+        const ry2 = ry1 + Math.sin(right_arm_angle) * arm_len;
+        const rx3 = rx2 + Math.cos(right_arm_angle - 0.8 * Math.sin(base_t * 3 + this.phase)) * forearm_len;
+        const ry3 = ry2 + Math.sin(right_arm_angle - 0.8 * Math.sin(base_t * 3 + this.phase)) * forearm_len;
+
+        const thigh_len = 26 * s;
+        const shin_len = 24 * s;
+
+        let left_hip = { x: hip_x - 8 * s, y: hip_y };
+        let right_hip = { x: hip_x + 8 * s, y: hip_y };
+
+        const step_angle = step * 0.6;
+        const cross_angle = cross_step * 0.4;
+
+        let l_knee_x = left_hip.x - Math.sin(step_angle + cross_angle) * thigh_len;
+        let l_knee_y = left_hip.y + Math.cos(step_angle + cross_angle) * thigh_len;
+        let l_foot_x = l_knee_x - Math.sin(step_angle + cross_angle * 1.3) * shin_len;
+        let l_foot_y = l_knee_y + Math.cos(step_angle + cross_angle * 1.3) * shin_len;
+
+        let r_knee_x = right_hip.x + Math.sin(step_angle - cross_angle) * thigh_len;
+        let r_knee_y = right_hip.y + Math.cos(step_angle - cross_angle) * thigh_len;
+        let r_foot_x = r_knee_x + Math.sin(step_angle - cross_angle * 1.3) * shin_len;
+        let r_foot_y = r_knee_y + Math.cos(step_angle - cross_angle * 1.3) * shin_len;
+
+        const lfy_offset = ground_y - l_foot_y;
+        const rfy_offset = ground_y - r_foot_y;
+        const avg_offset = (lfy_offset + rfy_offset) * 0.5;
+
+        l_knee_y += avg_offset;
+        l_foot_y += avg_offset;
+        r_knee_y += avg_offset;
+        r_foot_y += avg_offset;
+        left_hip.y += avg_offset;
+        right_hip.y += avg_offset;
+        hip_y += avg_offset;
+        chest_y += avg_offset;
+        head_y += avg_offset;
+        shoulder_y += avg_offset;
+
+        const base = Math.sin(beat_phase + this.phase);
+        const rr = clamp((base + 1) * 110 + songProgress * 60, 0, 255) | 0;
+        const gg = clamp((Math.sin(beat_phase + 2 + this.phase) + 1) * 110, 0, 255) | 0;
+        const bb = clamp((Math.sin(beat_phase + 4 + this.phase) + 1) * 110, 0, 255) | 0;
+        const color = `rgb(${rr},${gg},${bb})`;
+
+        // gövde
+        drawLine(hip_x, hip_y, hip_x, chest_y, 4 * s, color);
+        // bacaklar
+        drawLine(left_hip.x, left_hip.y, l_knee_x, l_knee_y, 4 * s, color);
+        drawLine(l_knee_x, l_knee_y, l_foot_x, l_foot_y, 4 * s, color);
+        drawLine(right_hip.x, right_hip.y, r_knee_x, r_knee_y, 4 * s, color);
+        drawLine(r_knee_x, r_knee_y, r_foot_x, r_foot_y, 4 * s, color);
+
+        // kollar
+        drawLine(shoulder_left.x, shoulder_left.y, lx2, ly2, 4 * s, color);
+        drawLine(lx2, ly2, lx3, ly3, 4 * s, color);
+        drawLine(shoulder_right.x, shoulder_right.y, rx2, ry2, 4 * s, color);
+        drawLine(rx2, ry2, rx3, ry3, 4 * s, color);
+
+        // boyun
+        drawLine(hip_x, chest_y, hip_x, chest_y - 10 * s, 3 * s, color);
+
+        // kafa dış
+        drawCircle(hip_x, head_y, head_r, 3 * s, color);
+
+        // yüz detayları
+        const cx = hip_x;
+        const cy = head_y;
+
+        ctx.save();
+        ctx.strokeStyle = "rgba(255,255,255,0.9)";
+        ctx.fillStyle = "rgba(255,255,255,0.9)";
+        ctx.lineWidth = 1.2 * s;
+
+        const base_t2 = playing ? base_t : 0;
+        const blink = playing && Math.sin(base_t2 * 5 + this.phase) > 0.88;
+
+        const eye_offset_x = 5 * s;
+        const eye_offset_y = 4 * s;
+        const eye_r = Math.max(1, 2 * s);
+
+        if (blink) {
+          // çizgi şeklinde göz
+          ctx.beginPath();
+          ctx.moveTo(cx - eye_offset_x - 2, cy - eye_offset_y);
+          ctx.lineTo(cx - eye_offset_x + 2, cy - eye_offset_y);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(cx + eye_offset_x - 2, cy - eye_offset_y);
+          ctx.lineTo(cx + eye_offset_x + 2, cy - eye_offset_y);
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.arc(cx - eye_offset_x, cy - eye_offset_y, eye_r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(cx + eye_offset_x, cy - eye_offset_y, eye_r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        const mouth_y = cy + 4 * s;
+        if (playing && Math.sin(beat_phase) > 0) {
+          const mouth_w = 10 * s + songProgress * 10 * s;
+          ctx.beginPath();
+          ctx.moveTo(cx - mouth_w / 2, mouth_y);
+          ctx.lineTo(cx + mouth_w / 2, mouth_y);
+          ctx.stroke();
+        } else if (playing) {
+          ctx.beginPath();
+          ctx.arc(cx, mouth_y, Math.max(2, 3 * s), 0, Math.PI, false);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    const dancers = [];
+    const num_dancers = 8;
+    function initDancers() {
+      dancers.length = 0;
+      for (let i = 0; i < num_dancers; i++) {
+        const frac_x = (i + 1) / (num_dancers + 1);
+        const base_ground = HEIGHT * 0.55 + Math.random() * (HEIGHT * 0.37);
+        const scale = 0.9 + Math.random() * 0.4;
+        const phase = Math.random() * Math.PI * 2;
+        dancers.push(new Dancer(frac_x, base_ground, scale, phase));
+      }
+    }
+
+    // ==== Neon buton ====
+    const buttonRect = { x: (WIDTH - 260) / 2, y: (HEIGHT - 100) / 2, w: 260, h: 100 };
+
+    function drawNeonButton(rect, text, active) {
+      const t = performance.now() / 1000;
+      const pulse = (Math.sin(t * 3) + 1) * 0.05 + 1.0;
+      const w = rect.w * pulse;
+      const h = rect.h * pulse;
+      const cx = rect.x + rect.w / 2;
+      const cy = rect.y + rect.h / 2;
+      const x = cx - w / 2;
+      const y = cy - h / 2;
+
+      const glowAlpha = (active || isPlaying) ? 0.55 : 0.35;
+
+      // glow
+      ctx.save();
+      ctx.globalAlpha = glowAlpha;
+      ctx.shadowBlur = 40;
+      ctx.shadowColor = "rgba(0,0,0,0.15)";
+      ctx.fillStyle = "rgba(255,255,255,1)";
+      const radius = 35;
+      roundRect(x - 30, y - 30, w + 60, h + 60, 40);
+      ctx.fill();
+      ctx.restore();
+
+      // buton gövdesi
+      ctx.save();
+      const r = clamp((Math.sin(t * 4) + 1) * 120 + 15, 0, 255) | 0;
+      const g = clamp((Math.sin(t * 4 + 2) + 1) * 120 + 15, 0, 255) | 0;
+      const b = clamp((Math.sin(t * 4 + 4) + 1) * 120 + 15, 0, 255) | 0;
+      const borderColor = `rgb(${r},${g},${b})`;
+
+      // iç kısım
+      ctx.fillStyle = "rgba(5,5,5,0.9)";
+      roundRect(x, y, w, h, radius);
+      ctx.fill();
+
+      // border
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = borderColor;
+      roundRect(x, y, w, h, radius);
+      ctx.stroke();
+
+      // üçgen (play ikonu)
+      const triSize = 24;
+      const triCenterX = cx - 40;
+      const triCenterY = cy;
+      ctx.beginPath();
+      ctx.moveTo(triCenterX - triSize / 2, triCenterY - triSize);
+      ctx.lineTo(triCenterX - triSize / 2, triCenterY + triSize);
+      ctx.lineTo(triCenterX + triSize, triCenterY);
+      ctx.closePath();
+      ctx.fillStyle = borderColor;
+      ctx.fill();
+
+      // yazı
+      ctx.fillStyle = borderColor;
+      ctx.font = "bold 32px Arial";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, cx - 5, cy);
+      ctx.restore();
+    }
+
+    function roundRect(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    }
+
+    // ==== Ses çalma ====
+    function playSegment() {
+      if (!audio) return;
+
+      audio.pause();
+      audio.currentTime = START_TIME;
+      audio.play().catch(() => {
+        console.log("Autoplay engellendi, kullanıcı etkileşimi gerekli.");
+      });
+
+      isPlaying = true;
+      playStartTime = performance.now() / 1000;
+      animationTime = 0;
+      heartSpawnAccumulator = 0;
+      fireworks.length = 0;
+      hearts.length = 0;
+    }
+
+    audio.addEventListener("timeupdate", () => {
+      if (!isPlaying) return;
+      if (audio.currentTime >= END_TIME) {
+        audio.pause();
+        isPlaying = false;
+      }
+    });
+
+    audio.addEventListener("ended", () => {
+      isPlaying = false;
+    });
+
+    // ==== Ana döngü ====
+    function loop(nowMs) {
+      const now = nowMs / 1000;
+      const dt = now - lastFrameTime;
+      lastFrameTime = now;
+
+      if (isPlaying) animationTime += dt;
+
+      let songTime = 0;
+      let songProgress = 0;
+
+      if (isPlaying && playStartTime != null) {
+        songTime = audio.currentTime - START_TIME;
+        if (songTime < 0) songTime = 0;
+        if (SEGMENT_DURATION > 0) {
+          songProgress = clamp(songTime / SEGMENT_DURATION, 0, 1);
+        }
+        if (songTime >= SEGMENT_DURATION - 0.01) {
+          isPlaying = false;
+          audio.pause();
+        }
+      }
+
+      const anim_t = animationTime;
+
+      // --- BURASI ÖNEMLİ: Çalmıyorken sade beyaz ekran + buton ---
+      if (!isPlaying) {
+        // beyaz arka plan
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, WIDTH, HEIGHT);
+      } else {
+        // çalarken tüm animasyonlar
+        drawNeonBackground(anim_t);
+        drawNeonRings(anim_t);
+        drawStarRays(anim_t);
+        drawSpiralDots(anim_t);
+        drawOrbitingOrbs(anim_t);
+
+        for (const d of dancers) {
+          d.draw(anim_t, songTime, songProgress, isPlaying);
+        }
+
+        // kalpler
+        heartSpawnAccumulator += dt * HEARTS_PER_SECOND;
+        while (heartSpawnAccumulator >= 1.0) {
+          heartSpawnAccumulator -= 1.0;
+          const hx = Math.random() * WIDTH;
+          const hy = HEIGHT * 0.3 + Math.random() * (HEIGHT * 0.75);
+          const scale = 0.7 + Math.random() * 0.7;
+          hearts.push(new Heart(hx, hy, scale));
+        }
+
+        for (const h of hearts) h.update(dt);
+        for (const h of hearts) h.draw();
+        for (let i = hearts.length - 1; i >= 0; i--) {
+          if (hearts[i].isDead()) hearts.splice(i, 1);
+        }
+
+        // firework
+        const interval = FIREWORK_INTERVAL * 0.6;
+        if (now - lastFireworkTime > interval) {
+          const fx = WIDTH * 0.1 + Math.random() * (WIDTH * 0.8);
+          const fy = HEIGHT * 0.15 + Math.random() * (HEIGHT * 0.45);
+          fireworks.push(new Firework(fx, fy));
+          lastFireworkTime = now;
+        }
+
+        for (const fw of fireworks) fw.update(dt);
+        for (const fw of fireworks) fw.draw();
+        for (let i = fireworks.length - 1; i >= 0; i--) {
+          if (fireworks[i].isDead()) fireworks.splice(i, 1);
+        }
+      }
+
+      // buton her durumda çizilsin
+      const hovering = pointInRect(mouseX, mouseY, buttonRect);
+      const buttonText = isPlaying ? "PLAYING..." : "PLAY";
+      drawNeonButton(buttonRect, buttonText, hovering || isPlaying);
+
+      requestAnimationFrame(loop);
+    }
+
+    // başlat
+    initDancers();
+    resize();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
+
